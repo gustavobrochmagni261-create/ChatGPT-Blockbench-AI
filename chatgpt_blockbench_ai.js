@@ -3,132 +3,310 @@
     let aiAction;
     let aiDialog;
 
+    const API_URL =
+        'https://blockbench-ai-api.esmeraldabroch.workers.dev/api/chat';
+
     function message(text) {
-        Blockbench.showQuickMessage(text);
+        Blockbench.showQuickMessage(String(text));
     }
 
-    function createCube(name, from, to) {
+    function selectedCubes() {
+        return Cube.selected.slice();
+    }
+
+    function refresh(elements) {
+        Canvas.updateView({
+            elements: elements || [],
+            element_aspects: {
+                geometry: true,
+                transform: true
+            },
+            selection: true,
+            groups: true
+        });
+    }
+
+    function validNumber(n) {
+        return typeof n === 'number' && Number.isFinite(n);
+    }
+
+    function validVector(v) {
+        return Array.isArray(v) &&
+            v.length === 3 &&
+            v.every(validNumber);
+    }
+
+    function createCube(action) {
+        if (!validVector(action.from) ||
+            !validVector(action.to)) {
+            throw new Error('Coordenadas inválidas para criar cubo.');
+        }
+
+        for (let i = 0; i < 3; i++) {
+            if (action.from[i] < -256 ||
+                action.to[i] > 256 ||
+                action.from[i] >= action.to[i]) {
+                throw new Error('Dimensões do cubo inválidas.');
+            }
+        }
+
         const cube = new Cube({
-            name: name,
-            from: from,
-            to: to
+            name: String(action.name || 'AI_Cube').slice(0, 60),
+            from: action.from,
+            to: action.to
         }).init();
 
         cube.addTo();
         return cube;
     }
 
-    function createCharacter() {
+    function applyAction(action) {
+        if (!action || typeof action.type !== 'string') {
+            throw new Error('Ação inválida.');
+        }
+
+        if (action.type === 'create_cube') {
+            Undo.initEdit({
+                elements: [],
+                outliner: true
+            });
+
+            try {
+                const cube = createCube(action);
+
+                Undo.finishEdit('IA: criar cubo', {
+                    elements: [cube],
+                    outliner: true
+                });
+
+                refresh([cube]);
+                return 'Cubo criado: ' + cube.name;
+            } catch (e) {
+                Undo.cancelEdit();
+                throw e;
+            }
+        }
+
+        const selected = selectedCubes();
+
+        if (!selected.length) {
+            throw new Error(
+                'Selecione cubos antes de pedir essa alteração.'
+            );
+        }
+
         Undo.initEdit({
-            elements: [],
+            elements: selected,
             outliner: true
         });
 
-        const parts = [];
+        try {
+            if (action.type === 'move_selected') {
+                const x = validNumber(action.x) ? action.x : 0;
+                const y = validNumber(action.y) ? action.y : 0;
+                const z = validNumber(action.z) ? action.z : 0;
 
-        parts.push(createCube(
-            'Head', [-2, 16, -2], [2, 20, 2]
-        ));
+                selected.forEach(cube => {
+                    cube.from[0] += x;
+                    cube.from[1] += y;
+                    cube.from[2] += z;
 
-        parts.push(createCube(
-            'Body', [-2, 8, -1], [2, 16, 1]
-        ));
+                    cube.to[0] += x;
+                    cube.to[1] += y;
+                    cube.to[2] += z;
+                });
+            }
 
-        parts.push(createCube(
-            'Left_Arm', [-4, 8, -1], [-2, 15, 1]
-        ));
+            else if (action.type === 'scale_selected') {
+                const factor = action.factor;
 
-        parts.push(createCube(
-            'Right_Arm', [2, 8, -1], [4, 15, 1]
-        ));
+                if (!validNumber(factor) ||
+                    factor <= 0 || factor > 10) {
+                    throw new Error('Escala inválida.');
+                }
 
-        parts.push(createCube(
-            'Left_Leg', [-2, 0, -1], [0, 8, 1]
-        ));
+                selected.forEach(cube => {
+                    const center = cube.getCenter();
 
-        parts.push(createCube(
-            'Right_Leg', [0, 0, -1], [2, 8, 1]
-        ));
+                    for (let i = 0; i < 3; i++) {
+                        cube.from[i] =
+                            center[i] +
+                            (cube.from[i] - center[i]) * factor;
 
-        Undo.finishEdit(
-            'Create AI Character',
-            { elements: parts, outliner: true }
-        );
+                        cube.to[i] =
+                            center[i] +
+                            (cube.to[i] - center[i]) * factor;
+                    }
+                });
+            }
 
-        Canvas.updateView({
-            elements: parts,
-            element_aspects: { geometry: true },
-            selection: true
-        });
+            else if (action.type === 'rotate_selected') {
+                const axis = action.axis;
+                const degrees = action.degrees;
 
-        message('Personagem criado!');
+                if (![0, 1, 2].includes(axis) ||
+                    !validNumber(degrees) ||
+                    Math.abs(degrees) > 360) {
+                    throw new Error('Rotação inválida.');
+                }
+
+                selected.forEach(cube => {
+                    cube.rotation[axis] += degrees;
+                });
+            }
+
+            else if (action.type === 'rename_selected') {
+                const name = String(action.name || '').slice(0, 60);
+
+                if (!name) throw new Error('Nome vazio.');
+
+                selected.forEach((cube, index) => {
+                    cube.name = selected.length > 1
+                        ? name + '_' + (index + 1)
+                        : name;
+                });
+            }
+
+            else if (action.type === 'duplicate_selected') {
+                const copies = selected.map(cube => cube.duplicate());
+
+                Undo.finishEdit('IA: duplicar cubos', {
+                    elements: copies,
+                    outliner: true
+                });
+
+                refresh(copies);
+                return copies.length + ' cubo(s) duplicado(s).';
+            }
+
+            else if (action.type === 'delete_selected') {
+                selected.forEach(cube => cube.remove());
+
+                Undo.finishEdit('IA: apagar cubos', {
+                    elements: selected,
+                    outliner: true
+                });
+
+                refresh([]);
+                return 'Cubos selecionados apagados.';
+            }
+
+            else {
+                throw new Error(
+                    'Operação ainda não permitida: ' + action.type
+                );
+            }
+
+            refresh(selected);
+            Undo.finishEdit('IA: ' + action.type);
+
+            return 'Alteração aplicada: ' + action.type;
+
+        } catch (e) {
+            Undo.cancelEdit();
+            throw e;
+        }
     }
 
-    function createSingleCube() {
-        Undo.initEdit({
-            elements: [],
-            outliner: true
-        });
+    function parsePlan(text) {
+        let cleaned = String(text || '').trim();
 
-        const cube = createCube(
-            'AI_Cube',
-            [-4, 0, -4],
-            [4, 8, 4]
-        );
+        cleaned = cleaned
+            .replace(/^```json\s*/i, '')
+            .replace(/^```\s*/i, '')
+            .replace(/\s*```$/i, '');
 
-        Undo.finishEdit(
-            'Create AI Cube',
-            { elements: [cube], outliner: true }
-        );
+        const plan = JSON.parse(cleaned);
 
-        Canvas.updateView({
-            elements: [cube],
-            element_aspects: { geometry: true },
-            selection: true
-        });
+        if (!plan || !Array.isArray(plan.actions)) {
+            throw new Error('A resposta da IA não contém ações válidas.');
+        }
 
-        message('Cubo criado!');
+        if (plan.actions.length > 50) {
+            throw new Error('A IA enviou ações demais. Limite: 50.');
+        }
+
+        return plan;
     }
 
-    function executeCommand(prompt) {
-        prompt = String(prompt || '').toLowerCase();
-
-        if (prompt.includes('personagem') ||
-            prompt.includes('boneco')) {
-            createCharacter();
+    async function askAI(prompt, token) {
+        if (!token || token.length < 20) {
+            message('Informe seu token de acesso.');
             return;
         }
 
-        if (prompt.includes('cubo') ||
-            prompt.includes('bloco')) {
-            createSingleCube();
-            return;
-        }
+        message('Enviando pedido para a inteligência artificial...');
 
-        message(
-            'Experimente: criar cubo ou criar personagem.'
-        );
+        try {
+            const response = await fetch(API_URL, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'X-BB-Token': token
+                },
+                body: JSON.stringify({
+                    prompt: prompt
+                })
+            });
+
+            const data = await response.json();
+
+            if (!response.ok) {
+                throw new Error(
+                    data.error || 'Erro HTTP ' + response.status
+                );
+            }
+
+            const plan = parsePlan(data.result);
+
+            if (!plan.actions.length) {
+                message(plan.message || 'A IA não criou ações.');
+                return;
+            }
+
+            const results = [];
+
+            for (const action of plan.actions) {
+                results.push(applyAction(action));
+            }
+
+            message(
+                (plan.message || 'Pedido concluído.') +
+                ' | ' + results.length + ' operação(ões).'
+            );
+
+        } catch (error) {
+            console.error('Blockbench AI:', error);
+            message('Erro: ' + error.message);
+        }
     }
 
     function openAI() {
         aiDialog = new Dialog({
             id: 'chatgpt_blockbench_ai',
-            title: 'ChatGPT Blockbench AI',
-            width: 420,
+            title: 'ChatGPT Blockbench AI 0.3.0',
+            width: 460,
 
             form: {
                 prompt: {
-                    label: 'Digite seu comando',
+                    label: 'Descreva o modelo ou alteração',
                     type: 'text',
-                    placeholder: 'Criar personagem',
-                    value: 'criar cubo'
+                    placeholder: 'Criar um dragão com asas azuis',
+                    value: ''
+                },
+
+                token: {
+                    label: 'BLOCKBENCH_ACCESS_TOKEN',
+                    type: 'password',
+                    placeholder: 'Digite seu token de acesso',
+                    value: ''
                 }
             },
 
-            buttons: ['Executar', 'Fechar'],
+            buttons: ['Enviar para IA', 'Fechar'],
 
             onConfirm(result) {
-                executeCommand(result.prompt);
+                askAI(result.prompt, result.token);
             }
         });
 
@@ -138,9 +316,9 @@
     Plugin.register('chatgpt_blockbench_ai', {
         title: 'ChatGPT Blockbench AI',
         author: 'Gustavo Broch Magni',
-        description: 'Assistente experimental de modelagem 3D',
+        description: 'Assistente de modelagem 3D conectado à IA',
         icon: 'smart_toy',
-        version: '0.1.0',
+        version: '0.3.0',
         min_version: '4.8.0',
         variant: 'both',
 
@@ -155,8 +333,7 @@
             );
 
             MenuBar.addAction(aiAction, 'tools');
-
-            message('ChatGPT Blockbench AI ativado!');
+            message('Blockbench AI 0.3.0 ativado!');
         },
 
         onunload() {
